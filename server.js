@@ -1,4 +1,3 @@
-
 'use strict';
 
 const express = require('express');
@@ -13,10 +12,16 @@ const HTML_FILE = path.join(__dirname, 'producao.html');
 const JS_FILE = path.join(__dirname, 'producao.js');
 const JSON_FILE = path.join(__dirname, 'banco_local.json');
 
+const SUPABASE_FALLBACK_URL =
+    'postgresql://postgres.arzeuhkhqmuruozgpzjp:Abde08092016%25%23@aws-2-us-east-1.pooler.supabase.com:5432/postgres';
+
+const DATABASE_URL = process.env.DATABASE_URL || SUPABASE_FALLBACK_URL;
+
 app.disable('x-powered-by');
 app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ extended: true }));
+app.use(express.static(__dirname));
 
-// Verifica os arquivos essenciais antes de iniciar.
 if (!fs.existsSync(HTML_FILE)) {
     console.error('ERRO: arquivo producao.html não encontrado.');
     process.exit(1);
@@ -27,14 +32,8 @@ if (!fs.existsSync(JS_FILE)) {
     process.exit(1);
 }
 
-// O endereço do banco deve permanecer privado nas variáveis do Render.
-if (!process.env.DATABASE_URL) {
-    console.error('ERRO: configure DATABASE_URL no Render.');
-    process.exit(1);
-}
-
 const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
+    connectionString: DATABASE_URL,
     ssl: { rejectUnauthorized: false },
     connectionTimeoutMillis: 15000,
     idleTimeoutMillis: 30000,
@@ -43,10 +42,34 @@ const pool = new Pool({
 
 let shuttingDown = false;
 
+// Trava anti-duplicação no servidor para POST idêntico em menos de 5 segundos.
+const recentPostRequests = new Map();
+
+app.use((req, res, next) => {
+    if (req.method !== 'POST') return next();
+
+    const fingerprint = `${req.path}:${JSON.stringify(req.body)}`;
+    const now = Date.now();
+    const lastTime = recentPostRequests.get(fingerprint);
+
+    if (lastTime && (now - lastTime) < 5000) {
+        console.warn(`Requisição duplicada bloqueada em ${req.path}`);
+        return res.status(200).json({ success: true, duplicatedIgnored: true });
+    }
+
+    recentPostRequests.set(fingerprint, now);
+
+    for (const [key, timestamp] of recentPostRequests.entries()) {
+        if (now - timestamp > 10000) recentPostRequests.delete(key);
+    }
+
+    next();
+});
+
 // Cria a tabela e inicializa o registro principal.
 async function prepararBanco() {
     await pool.query(`
-        CREATE TABLE IF NOT EXISTS primus_data (
+        CREATE TABLE IF NOT EXISTS public.primus_data (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             dados JSONB NOT NULL,
             atualizado_em TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -54,10 +77,9 @@ async function prepararBanco() {
     `);
 
     const resultado = await pool.query(
-        'SELECT id FROM primus_data WHERE id = 1'
+        'SELECT id FROM public.primus_data WHERE id = 1'
     );
 
-    // Só importa o JSON antigo se ainda não houver dados no PostgreSQL.
     if (resultado.rowCount === 0) {
         let dados = {
             orders: [],
@@ -93,17 +115,16 @@ async function prepararBanco() {
         }
 
         await pool.query(
-            `INSERT INTO primus_data (id, dados)
+            `INSERT INTO public.primus_data (id, dados)
              VALUES (1, $1::jsonb)
              ON CONFLICT (id) DO NOTHING`,
             [JSON.stringify(dados)]
         );
     }
 
-    // Confirma que a tabela pode ser consultada.
-    await pool.query('SELECT dados FROM primus_data WHERE id = 1');
+    await pool.query('SELECT dados FROM public.primus_data WHERE id = 1');
 
-    console.log('PostgreSQL conectado e tabela verificada.');
+    console.log('PostgreSQL (Supabase) conectado e tabela verificada.');
 }
 
 // Página principal.
@@ -142,7 +163,7 @@ app.get('/health', async (req, res) => {
 app.get('/api/data', async (req, res) => {
     try {
         const resultado = await pool.query(
-            'SELECT dados FROM primus_data WHERE id = 1'
+            'SELECT dados FROM public.primus_data WHERE id = 1'
         );
 
         const dados = resultado.rows[0]?.dados || {
@@ -186,7 +207,7 @@ app.post('/api/data', async (req, res) => {
 
     try {
         await pool.query(
-            `INSERT INTO primus_data (id, dados, atualizado_em)
+            `INSERT INTO public.primus_data (id, dados, atualizado_em)
              VALUES (1, $1::jsonb, NOW())
              ON CONFLICT (id)
              DO UPDATE SET
